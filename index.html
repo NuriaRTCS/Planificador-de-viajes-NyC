@@ -1295,8 +1295,14 @@
           <input type="hidden" id="advanceEditId" value="">
           <div class="form-group">
             <label class="form-label">Viaje Destino del Anticipo:</label>
-            <select id="inputAdvanceTripId" class="form-control" required>
+            <select id="inputAdvanceTripId" class="form-control" required onchange="updateAdvanceStageSelector(this.value)">
               <!-- Rellenado dinámicamente con los viajes del año activo -->
+            </select>
+          </div>
+          <div class="form-group" id="advanceStageGroup" style="display: none;">
+            <label class="form-label">Etapa / Alojamiento específico (opcional):</label>
+            <select id="inputAdvanceStageIdx" class="form-control">
+              <option value="">Reparto automático entre etapas</option>
             </select>
           </div>
           <div class="form-group">
@@ -1732,8 +1738,8 @@
   </footer>
 
   <!-- SCRIPTS -->
-  <script src="data.js?v=3.3"></script>
-  <script src="cloudSync.js?v=3.3"></script>
-  <script src="app.js?v=3.3"></script>
+  <script src="data.js?v=3.4"></script>
+  <script src="cloudSync.js?v=3.4"></script>
+  <script src="app.js?v=3.4"></script>
 </body>
 </html>

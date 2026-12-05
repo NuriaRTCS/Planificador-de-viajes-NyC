@@ -114,6 +114,8 @@ window.getDailyQuoteIndex = getDailyQuoteIndex;
 window.getDailyTravelQuote = getDailyTravelQuote;
 window.renderDailyTravelQuote = renderDailyTravelQuote;
 window.cycleTravelQuote = cycleTravelQuote;
+window.updateAdvanceStageSelector = updateAdvanceStageSelector;
+window.resolveAdvanceStageIndex = resolveAdvanceStageIndex;
 
 function initApp() {
   db = loadDatabase();
@@ -673,21 +675,59 @@ function promptDeleteYear() {
 // ------------------------------------------------------------
 // ESTADÍSTICAS RÁPIDAS Y CÁLCULO DE PAGOS
 // ------------------------------------------------------------
+function normalizeTextForMatch(str) {
+  return (str || "")
+    .toString()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function resolveAdvanceStageIndex(trip, adv) {
+  if (!trip || !Array.isArray(trip.stages) || trip.stages.length === 0 || !adv) return null;
+  if (adv.stageIdx !== undefined && adv.stageIdx !== null && adv.stageIdx !== "") {
+    const idx = parseInt(adv.stageIdx, 10);
+    if (!isNaN(idx) && idx >= 0 && idx < trip.stages.length) return idx;
+  }
+  const haystack = normalizeTextForMatch(`${adv.concept || ""} ${adv.notes || ""}`);
+  if (!haystack) return null;
+
+  const matchedIndices = [];
+  trip.stages.forEach((st, idx) => {
+    const candidates = [
+      st.accommodationName,
+      st.destination,
+      st.name
+    ].map(normalizeTextForMatch).filter(c => c.length >= 4 && c !== "alojamiento");
+
+    const isMatch = candidates.some(cand => {
+      if (haystack.includes(cand)) return true;
+      // Si el nombre incluye "Alojamiento en X", extraer "X"
+      const cleaned = cand.replace(/^(alojamiento en|etapa \d+:|hotel|camping|apartamento)\s+/g, "").trim();
+      return cleaned.length >= 4 && haystack.includes(cleaned);
+    });
+    if (isMatch) matchedIndices.push(idx);
+  });
+
+  return matchedIndices.length === 1 ? matchedIndices[0] : null;
+}
+
 function getTripTotalPaid(t) {
   if (!t) return 0;
-  let paidFromAdvances = 0;
-  if (t.advances && t.advances.length > 0) {
-    paidFromAdvances = t.advances.reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0);
+  const paidFromAdvances = Array.isArray(t.advances)
+    ? t.advances.reduce((acc, a) => acc + (parseFloat(a.amount) || 0), 0)
+    : 0;
+  if (paidFromAdvances > 0 || (t.stages && t.stages.length > 0)) {
+    return paidFromAdvances;
   }
   let paidFromPayments = 0;
   if (t.accommodation && t.accommodation.payments) {
     t.accommodation.payments.forEach(p => {
       if (p.status === 'pagado') paidFromPayments += (parseFloat(p.amount) || 0);
     });
-  } else if (t.stages && t.stages.length > 0) {
-    t.stages.forEach(st => { paidFromPayments += (parseFloat(st.paid) || 0); });
   }
-  return Math.max(paidFromAdvances, paidFromPayments);
+  return paidFromPayments;
 }
 
 function getMonthFromDate(dateStr) {
@@ -816,13 +856,45 @@ function recalculateAllTripFinancials(specificTrip = null) {
       t.accommodation.pendingCost = Math.max(0, totalCost - totalPaid);
     }
     if (t.stages && t.stages.length > 0) {
-      let remainingPaid = totalPaid;
+      const stageAssigned = new Array(t.stages.length).fill(0);
+      let unassignedPaid = 0;
+
+      if (Array.isArray(t.advances) && t.advances.length > 0) {
+        t.advances.forEach(adv => {
+          const amt = parseFloat(adv.amount) || 0;
+          if (amt <= 0) return;
+          const targetIdx = resolveAdvanceStageIndex(t, adv);
+          if (targetIdx !== null && targetIdx >= 0 && targetIdx < t.stages.length) {
+            stageAssigned[targetIdx] += amt;
+          } else {
+            unassignedPaid += amt;
+          }
+        });
+      } else {
+        unassignedPaid = totalPaid;
+      }
+
+      // Aplicar primero lo asignado específicamente a cada etapa
+      t.stages.forEach((st, idx) => {
+        const stCost = parseFloat(st.cost) || 0;
+        const directPaid = stageAssigned[idx] || 0;
+        const applied = Math.min(stCost, directPaid);
+        st.paid = applied;
+        if (directPaid > stCost) {
+          unassignedPaid += (directPaid - stCost);
+        }
+      });
+
+      // Repartir el resto sin etapa específica entre lo que aún quede pendiente
       t.stages.forEach(st => {
         const stCost = parseFloat(st.cost) || 0;
-        const stPaid = Math.min(stCost, remainingPaid);
-        st.paid = stPaid;
-        st.pending = Math.max(0, stCost - stPaid);
-        remainingPaid = Math.max(0, remainingPaid - stPaid);
+        const stillNeeded = Math.max(0, stCost - (st.paid || 0));
+        if (unassignedPaid > 0 && stillNeeded > 0) {
+          const extra = Math.min(stillNeeded, unassignedPaid);
+          st.paid = (st.paid || 0) + extra;
+          unassignedPaid = Math.max(0, unassignedPaid - extra);
+        }
+        st.pending = Math.max(0, stCost - (st.paid || 0));
       });
     }
   });
@@ -6035,12 +6107,15 @@ function renderAdvancesSection() {
   trips.forEach(t => {
     if (!Array.isArray(t.advances)) t.advances = [];
     t.advances.forEach(adv => {
+      const stageIdx = resolveAdvanceStageIndex(t, adv);
+      const stageObj = (stageIdx !== null && t.stages && t.stages[stageIdx]) ? t.stages[stageIdx] : null;
       allAdvances.push({
         ...adv,
         tripId: t.id,
         tripName: t.name,
         tripDestination: t.destination || "",
-        tripCategory: t.category || ""
+        tripCategory: t.category || "",
+        stageLabel: stageObj ? (stageObj.accommodationName || stageObj.name || `Etapa ${stageIdx + 1}`) : ""
       });
     });
   });
@@ -6074,7 +6149,7 @@ function renderAdvancesSection() {
     <tr>
       <td>
         <span style="font-weight: 700; color: #1e293b;">${escapeHtml(adv.tripName)}</span>
-        ${adv.tripDestination ? `<div style="font-size: 0.75rem; color: #64748b;">📍 ${escapeHtml(adv.tripDestination)}</div>` : ''}
+        ${adv.stageLabel ? `<div style="font-size: 0.75rem; color: #0284c7; font-weight: 600;">🏠 ${escapeHtml(adv.stageLabel)}</div>` : (adv.tripDestination ? `<div style="font-size: 0.75rem; color: #64748b;">📍 ${escapeHtml(adv.tripDestination)}</div>` : '')}
       </td>
       <td style="font-weight: 600; color: #0f172a;">${escapeHtml(adv.concept || 'Anticipo')}</td>
       <td style="font-family: monospace; font-size: 0.85rem; color: #334155;">${formatDateSpanish(adv.date)}</td>
@@ -6087,6 +6162,30 @@ function renderAdvancesSection() {
       </td>
     </tr>
   `).join("");
+}
+
+function updateAdvanceStageSelector(tripId, selectedStageIdx = "") {
+  const stageGroup = document.getElementById("advanceStageGroup");
+  const stageSelect = document.getElementById("inputAdvanceStageIdx");
+  if (!stageGroup || !stageSelect) return;
+
+  const yearData = db.years[currentYear];
+  const trip = yearData && yearData.trips ? yearData.trips.find(t => t.id === tripId) : null;
+
+  if (trip && Array.isArray(trip.stages) && trip.stages.length > 0) {
+    stageGroup.style.display = "block";
+    stageSelect.innerHTML = `<option value="">Reparto automático entre etapas</option>` +
+      trip.stages.map((st, idx) => {
+        const label = st.accommodationName ? `${st.name} (${st.accommodationName})` : st.name;
+        const pendingInfo = ` — Pendiente: ${formatCurrency(st.pending !== undefined ? st.pending : st.cost)}`;
+        return `<option value="${idx}">${escapeHtml(label)}${pendingInfo}</option>`;
+      }).join("");
+    stageSelect.value = (selectedStageIdx !== null && selectedStageIdx !== undefined && selectedStageIdx !== "") ? String(selectedStageIdx) : "";
+  } else {
+    stageGroup.style.display = "none";
+    stageSelect.innerHTML = `<option value="">Reparto automático entre etapas</option>`;
+    stageSelect.value = "";
+  }
 }
 
 function openAdvanceModal(tripId = "", advanceId = "") {
@@ -6109,6 +6208,8 @@ function openAdvanceModal(tripId = "", advanceId = "") {
     if (adv) {
       document.getElementById("modalAdvanceTitle").textContent = "Editar Anticipo de Pago";
       if (selectTrip) selectTrip.value = tripId;
+      const detectedStageIdx = resolveAdvanceStageIndex(trip, adv);
+      updateAdvanceStageSelector(tripId, detectedStageIdx !== null ? detectedStageIdx : "");
       document.getElementById("inputAdvanceConcept").value = adv.concept || "";
       document.getElementById("inputAdvanceDate").value = adv.date || "";
       document.getElementById("inputAdvanceMethod").value = adv.method || "TPV virtual";
@@ -6120,6 +6221,7 @@ function openAdvanceModal(tripId = "", advanceId = "") {
     const currentFilterVal = document.getElementById("filterAdvanceTripSelect")?.value;
     const defaultTripId = tripId || (currentFilterVal && currentFilterVal !== "ALL" ? currentFilterVal : currentTripId) || (trips[0] ? trips[0].id : "");
     if (selectTrip && defaultTripId) selectTrip.value = defaultTripId;
+    updateAdvanceStageSelector(defaultTripId, "");
     document.getElementById("inputAdvanceConcept").value = "";
     document.getElementById("inputAdvanceDate").value = new Date().toISOString().split("T")[0];
     document.getElementById("inputAdvanceMethod").value = "TPV virtual";
@@ -6137,6 +6239,8 @@ function handleSaveAdvance(e) {
 
   const trips = yearData.trips || [];
   const selectedTripId = document.getElementById("inputAdvanceTripId").value;
+  const stageIdxRaw = document.getElementById("inputAdvanceStageIdx") ? document.getElementById("inputAdvanceStageIdx").value : "";
+  const stageIdx = (stageIdxRaw !== "" && stageIdxRaw !== null && stageIdxRaw !== undefined) ? parseInt(stageIdxRaw, 10) : null;
   const advanceId = document.getElementById("advanceEditId").value;
   const concept = document.getElementById("inputAdvanceConcept").value.trim();
   const date = document.getElementById("inputAdvanceDate").value;
@@ -6173,11 +6277,12 @@ function handleSaveAdvance(e) {
       if (Array.isArray(t.advances)) {
         const idx = t.advances.findIndex(a => a.id === advanceId);
         if (idx !== -1) {
+          const updatedAdv = { id: advanceId, concept, date, method, amount, notes, stageIdx };
           if (t.id === selectedTripId) {
-            t.advances[idx] = { id: advanceId, concept, date, method, amount, notes };
+            t.advances[idx] = updatedAdv;
           } else {
             t.advances.splice(idx, 1);
-            targetTrip.advances.push({ id: advanceId, concept, date, method, amount, notes });
+            targetTrip.advances.push(updatedAdv);
           }
           foundOld = true;
           break;
@@ -6185,7 +6290,7 @@ function handleSaveAdvance(e) {
       }
     }
     if (!foundOld) {
-      targetTrip.advances.push({ id: advanceId, concept, date, method, amount, notes });
+      targetTrip.advances.push({ id: advanceId, concept, date, method, amount, notes, stageIdx });
     }
     showToast("Anticipo de pago actualizado con éxito", "success");
   } else {
@@ -6196,14 +6301,15 @@ function handleSaveAdvance(e) {
       date: date || new Date().toISOString().split("T")[0],
       method,
       amount,
-      notes
+      notes,
+      stageIdx
     };
     targetTrip.advances.push(newAdv);
     showToast("Anticipo de pago registrado con éxito", "success");
   }
 
-  // Recalcular todo lo relacionado con este viaje (saldos, pendientes, etapas, presupuesto)
-  recalculateAllTripFinancials(targetTrip);
+  // Recalcular todos los viajes del año (incluye si se movió un anticipo de un viaje a otro)
+  recalculateAllTripFinancials();
 
   saveDatabase(db);
   closeModal("modalAdvance");
@@ -6228,8 +6334,8 @@ function deleteAdvance(tripId, advanceId) {
   if (confirm(`¿Eliminar el anticipo de ${formatCurrency(adv.amount)} para "${trip.name}" (${adv.concept})?`)) {
     trip.advances.splice(advIndex, 1);
 
-    // Recalcular todo lo relacionado con este viaje
-    recalculateAllTripFinancials(trip);
+    // Recalcular todos los viajes del año
+    recalculateAllTripFinancials();
 
     saveDatabase(db);
     renderExpensesTab();
@@ -8106,3 +8212,5 @@ window.getDailyQuoteIndex = getDailyQuoteIndex;
 window.getDailyTravelQuote = getDailyTravelQuote;
 window.renderDailyTravelQuote = renderDailyTravelQuote;
 window.cycleTravelQuote = cycleTravelQuote;
+window.updateAdvanceStageSelector = updateAdvanceStageSelector;
+window.resolveAdvanceStageIndex = resolveAdvanceStageIndex;
