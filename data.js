@@ -421,6 +421,9 @@ function loadDatabase() {
 }
 
 function saveDatabase(data, isUserAction = true) {
+  if (isUserAction && data && typeof data === "object") {
+    data._lastUpdated = Date.now();
+  }
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
   } catch (e) {

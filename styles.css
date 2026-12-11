@@ -1902,9 +1902,39 @@ body::before {
     font-size: 16px !important; /* Previene auto-zoom molesto en iOS */
     min-height: 42px;
   }
-  .modal-body button,
-  .modal-body .btn {
-    min-height: 44px !important;
+  .modal-body button:not(.map-chip-btn):not(.btn-xs):not(.btn-clear-field):not(.btn-picker-link):not(.btn-edit-route-inline):not(.btn-add-activity-inline):not(.btn-meal-bank-add),
+  .modal-body .btn:not(.map-chip-btn):not(.btn-xs):not(.btn-clear-field):not(.btn-picker-link):not(.btn-edit-route-inline):not(.btn-add-activity-inline):not(.btn-meal-bank-add) {
+    min-height: 40px !important;
+  }
+
+  /* Mapa interactivo siempre visible en móvil */
+  #modalMapPicker .modal-box {
+    padding: 0 !important;
+    max-height: 94vh !important;
+  }
+  #modalMapPicker .modal-body {
+    padding: 0.75rem !important;
+  }
+  #mapPickerWrapper {
+    min-height: 270px !important;
+    flex-shrink: 0 !important;
+  }
+  #mapPickerLeaflet,
+  #mapPickerGmapsIframe {
+    height: 270px !important;
+    min-height: 270px !important;
+  }
+  .modal-activity-main-row {
+    flex-wrap: wrap !important;
+  }
+  .modal-act-text-input {
+    min-width: 170px !important;
+    min-height: 36px !important;
+    font-size: 14px !important;
+  }
+  .modal-activity-actions {
+    width: 100% !important;
+    justify-content: flex-end !important;
   }
 
   /* Tablas con scroll horizontal touch */
@@ -1916,7 +1946,13 @@ body::before {
     -webkit-overflow-scrolling: touch !important;
   }
   .custom-table {
-    min-width: 620px;
+    min-width: 640px;
+  }
+  #itineraryDaysTable {
+    min-width: 820px !important;
+  }
+  #itineraryDaysTable th.col-itinerary-plan {
+    min-width: 280px !important;
   }
   .custom-table th,
   .custom-table td {
@@ -2188,7 +2224,7 @@ body::before {
   color: #1e293b;
   margin-bottom: 0.2rem;
   line-height: 1.35;
-  white-space: pre-wrap;
+  white-space: normal;
   font-weight: 500;
 }
 

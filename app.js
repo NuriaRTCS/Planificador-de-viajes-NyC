@@ -2352,12 +2352,12 @@ function renderModalActivitiesList() {
     return `
       <div class="modal-activity-row" draggable="true" data-modal-act-idx="${idx}" style="background: white; border: 1px solid #e2e8f0; border-radius: 6px; padding: 0.35rem 0.5rem; margin-bottom: 0.35rem; box-shadow: 0 1px 2px rgba(0,0,0,0.02); transition: all 0.15s ease;">
         <!-- Número de la actividad y descripción en la MISMA LÍNEA (código nº día.nº actividad) -->
-        <div style="display: flex; align-items: center; gap: 0.4rem; width: 100%;">
+        <div class="modal-activity-main-row" style="display: flex; align-items: center; gap: 0.4rem; width: 100%;">
           <span class="activity-drag-handle" title="Arrastra para reordenar esta actividad dentro del día" style="cursor: grab; color: #94a3b8; font-size: 1.15rem; line-height: 1; user-select: none;">⋮⋮</span>
           <strong class="activity-num-badge" style="color: #2563eb; font-size: 0.85rem; min-width: 28px;">${activityCode}</strong>
           <input type="text" class="form-control modal-act-text-input" style="flex: 1; min-width: 120px; font-size: 0.825rem; padding: 0.25rem 0.5rem; height: 31px;" placeholder="Descripción de la actividad..." value="${escapeHtml(act.text || '')}" oninput="updateModalActivityText(${idx}, this.value)">
           
-          <div style="display: inline-flex; align-items: center; gap: 0.35rem; flex-shrink: 0;">
+          <div class="modal-activity-actions" style="display: inline-flex; align-items: center; gap: 0.35rem; flex-shrink: 0;">
             <!-- Opción: Sin desplazamiento -->
             <label style="font-size: 0.7rem; font-weight: 600; color: ${isNoDisp ? '#15803d' : '#475569'}; background: ${isNoDisp ? '#f0fdf4' : '#f8fafc'}; border: 1px solid ${isNoDisp ? '#bbf7d0' : '#cbd5e1'}; padding: 2px 5px; border-radius: 4px; display: inline-flex; align-items: center; gap: 0.2rem; margin: 0; cursor: pointer; white-space: nowrap; user-select: none;" title="Marcar si esta actividad no requiere desplazamiento en vehículo">
               <input type="checkbox" ${isNoDisp ? 'checked' : ''} onchange="toggleActivityNoDisplacement(${idx}, this.checked)" style="width: 13px; height: 13px; accent-color: #2563eb; cursor: pointer;">
@@ -3099,10 +3099,10 @@ function initOrUpdatePickerMap(lat, lng, name) {
     }
 
     // Forzar redibujado de tamaño en múltiples intervalos para eliminar cualquier pantalla gris o retraso
-    [0, 50, 150, 300, 600].forEach(delay => {
+    [0, 50, 150, 300, 600, 1000].forEach(delay => {
       setTimeout(() => {
         if (mapPickerLeafletInstance) {
-          mapPickerLeafletInstance.invalidateSize();
+          mapPickerLeafletInstance.invalidateSize(true);
         }
       }, delay);
     });
@@ -3560,18 +3560,18 @@ function renderDayActivitiesCell(day, trip) {
     const routeBox = renderDayRouteBoxHtml(day, trip, actIdx);
     return `
       <div class="day-activity-item" draggable="true" data-day-orig-index="${day._origIndex}" data-act-index="${actIdx}">
-        <div class="day-activity-text" style="display: flex; align-items: center; justify-content: space-between; gap: 0.35rem;">
-          <div style="display: flex; align-items: center; gap: 0.35rem; flex: 1; min-width: 0;">
+        <div class="day-activity-text" style="display: flex; align-items: flex-start; justify-content: space-between; gap: 0.35rem;">
+          <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem; flex: 1; min-width: 0;">
             <span class="activity-drag-handle" title="Arrastra para reordenar esta actividad dentro del día">⋮⋮</span>
             <strong style="color: #2563eb; font-size: 0.825rem; white-space: nowrap;">${day.dayNum}.${actIdx + 1}</strong>
-            <span style="font-weight: 500; word-break: break-word;">${escapeHtml(act.text || '(Sin descripción)')}</span>
+            <span style="font-weight: 500; flex: 1 1 150px; min-width: 140px; overflow-wrap: break-word;">${escapeHtml(act.text || '(Sin descripción)')}</span>
             ${isNoDisp ? `
-              <span class="no-displacement-badge" title="Actividad sin desplazamiento asociado" style="font-size: 0.68rem; color: #15803d; background: #f0fdf4; border: 1px solid #bbf7d0; padding: 1px 5px; border-radius: 4px; margin-left: 0.35rem; font-weight: 600; white-space: nowrap; flex-shrink: 0;">
+              <span class="no-displacement-badge" title="Actividad sin desplazamiento asociado" style="font-size: 0.68rem; color: #15803d; background: #f0fdf4; border: 1px solid #bbf7d0; padding: 1px 5px; border-radius: 4px; font-weight: 600; white-space: nowrap; flex-shrink: 0;">
                 🚶 Sin desplazamiento
               </span>
             ` : ''}
           </div>
-          <button type="button" class="btn-edit-route-inline no-print" onclick="openDayRouteModal(${day._origIndex}, ${actIdx})" title="Configurar ruta para esta actividad">✏️</button>
+          <button type="button" class="btn-edit-route-inline no-print" onclick="openDayRouteModal(${day._origIndex}, ${actIdx})" title="Configurar ruta para esta actividad" style="flex-shrink: 0;">✏️</button>
         </div>
         ${routeBox}
       </div>

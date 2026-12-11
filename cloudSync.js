@@ -13,6 +13,9 @@ const SAFETY_BACKUP_TIME_KEY = 'planificador_safety_backup_time';
 
 let isReceivingFromServer = false;
 let hasInitialSyncCompleted = false; // Bloquea sobreescrituras accidentales durante el arranque
+let hasPendingLocalPush = false; // Evita que una descarga pise cambios recién hechos antes de subirlos
+let isPushingToCloud = false;
+let pendingPushData = null;
 let autoSyncDebounceTimer = null;
 let syncPollerInterval = null;
 let lastKnownRemoteTime = 0;
@@ -203,7 +206,7 @@ function setAutoSyncStatus(text, type = 'normal') {
 // ------------------------------------------------------------
 // 1. PUSH A LA NUBE (Envía los datos a Firebase con Anti-Sobreescritura)
 // ------------------------------------------------------------
-async function autoPushToCloud(pin, dataObj, isManual = false) {
+async function autoPushToCloud(pin, dataObj, isManual = false, useKeepalive = false) {
   if (!pin || typeof pin !== 'string') return;
   if (isReceivingFromServer) return;
 
@@ -217,55 +220,62 @@ async function autoPushToCloud(pin, dataObj, isManual = false) {
   const dbUrl = getActiveFirebaseDb();
   if (!dbUrl) return;
 
-  // VERIFICACIÓN PREVIA DE CONFLICTOS REMOTOS (Anti-Sobreescritura de versiones más nuevas o con más viajes)
-  if (!isManual) {
-    try {
-      const checkRes = await fetch(`${dbUrl}/rooms/${encodeURIComponent(cleanPin)}.json?nocache=${Date.now()}`);
-      if (checkRes.ok) {
-        const remoteData = await checkRes.json();
-        if (remoteData) {
-          const actualRemote = (remoteData.payload && typeof remoteData.payload === 'object') ? remoteData.payload : remoteData;
-          const remoteTime = remoteData._lastUpdated || remoteData.timestamp || actualRemote._lastUpdated || actualRemote.timestamp || 0;
-          const remoteTrips = countTripsInDb(actualRemote);
-          const localTrips = countTripsInDb(dataObj);
+  isPushingToCloud = true;
+  hasPendingLocalPush = false;
 
-          // Si la versión en la nube es más reciente que nuestra última sincronización conocida
-          // o si la nube tiene más viajes que los datos locales (evita borrar viajes creados en otro equipo)
-          if ((remoteTime > (lastKnownRemoteTime || 0) + 1500) || (remoteTrips > localTrips && remoteTime > (dataObj._lastUpdated || 0))) {
-            console.warn(`[CloudSync] Conflicto prevenido: la nube tiene datos más recientes o más viajes (${remoteTrips} vs ${localTrips}). Cancelando subida y descargando versión más reciente.`);
-            setAutoSyncStatus('🔄 Descargando versión más reciente de la nube...');
+  try {
+    // VERIFICACIÓN PREVIA DE CONFLICTOS REMOTOS (Anti-Sobreescritura real sin pisar ediciones locales más nuevas)
+    if (!isManual && !useKeepalive) {
+      try {
+        const checkRes = await fetch(`${dbUrl}/rooms/${encodeURIComponent(cleanPin)}.json?nocache=${Date.now()}`);
+        if (checkRes.ok) {
+          const remoteData = await checkRes.json();
+          if (remoteData) {
+            const actualRemote = (remoteData.payload && typeof remoteData.payload === 'object') ? remoteData.payload : remoteData;
+            const remoteTime = remoteData._lastUpdated || remoteData.timestamp || actualRemote._lastUpdated || actualRemote.timestamp || 0;
+            const remoteTrips = countTripsInDb(actualRemote);
+            const localTrips = countTripsInDb(dataObj);
+            const localEditTime = (dataObj && dataObj._lastUpdated) ? dataObj._lastUpdated : 0;
 
-            // Guardar copia local de seguridad por precaución antes de descargar
-            saveSafetyBackup(dataObj, 'conflicto_detectado');
+            // Solo cancelar si la nube tiene una edición REALMENTE más reciente que la del usuario local,
+            // o si la nube tiene más viajes creados después de nuestra última descarga
+            const remoteIsStrictlyNewer = remoteTime > localEditTime + 1500;
+            const remoteHasMoreTrips = remoteTrips > localTrips && remoteTime > (lastKnownRemoteTime || 0) + 1500;
 
-            await autoFetchFromCloud(pin, (newData) => {
-              window.db = newData;
-              if (typeof window.setAppDb === 'function') window.setAppDb(newData);
-              if (typeof initApp === 'function') initApp();
-              showToast('☁️ Se ha descargado la versión más reciente para evitar perder datos', 'info');
-            }, false);
-            return;
+            if (remoteIsStrictlyNewer || remoteHasMoreTrips) {
+              console.warn(`[CloudSync] Conflicto prevenido: la nube tiene datos más recientes o más viajes (${remoteTrips} vs ${localTrips}). Cancelando subida y descargando versión más reciente.`);
+              setAutoSyncStatus('🔄 Descargando versión más reciente de la nube...');
+
+              saveSafetyBackup(dataObj, 'conflicto_detectado');
+              isPushingToCloud = false;
+
+              await autoFetchFromCloud(pin, (newData) => {
+                window.db = newData;
+                if (typeof window.setAppDb === 'function') window.setAppDb(newData);
+                if (typeof initApp === 'function') initApp();
+                showToast('☁️ Se ha descargado la versión más reciente para evitar perder datos', 'info');
+              }, false);
+              return;
+            }
           }
         }
+      } catch (checkErr) {
+        console.warn('[CloudSync] No se pudo verificar versión remota previa al push:', checkErr);
       }
-    } catch (checkErr) {
-      console.warn('[CloudSync] No se pudo verificar versión remota previa al push:', checkErr);
     }
-  }
 
-  const now = Date.now();
-  const payload = { ...dataObj, _lastUpdated: now };
-  const payloadStr = JSON.stringify(payload);
+    const now = Math.max(Date.now(), (dataObj && dataObj._lastUpdated) || 0);
+    const payload = { ...dataObj, _lastUpdated: now };
+    const payloadStr = JSON.stringify(payload);
 
-  // 1. Guardar localmente
-  try {
-    localStorage.setItem('PLANIFICADOR_VIAJES_DB_V1', payloadStr);
-  } catch (e) {}
+    // 1. Guardar localmente
+    try {
+      localStorage.setItem('PLANIFICADOR_VIAJES_DB_V1', payloadStr);
+    } catch (e) {}
 
-  // 2. Enviar a Firebase REST
-  try {
+    // 2. Enviar a Firebase REST
     setAutoSyncStatus('⚡ Guardando cambios...');
-    const res = await fetch(`${dbUrl}/rooms/${encodeURIComponent(cleanPin)}.json`, {
+    const fetchOpts = {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -273,13 +283,19 @@ async function autoPushToCloud(pin, dataObj, isManual = false) {
         _lastUpdated: now,
         timestamp: now
       })
-    });
+    };
+    if (useKeepalive) {
+      fetchOpts.keepalive = true;
+    }
+
+    const res = await fetch(`${dbUrl}/rooms/${encodeURIComponent(cleanPin)}.json`, fetchOpts);
 
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
 
     lastKnownRemoteTime = now;
+    pendingPushData = null;
     setAutoSyncStatus('🟢 Sincronizado en tiempo real');
     if (isManual) {
       showToast('¡Datos subidos exitosamente a la nube!', 'success');
@@ -290,6 +306,8 @@ async function autoPushToCloud(pin, dataObj, isManual = false) {
     if (isManual) {
       showToast(`Error al subir: ${err.message}`, 'error');
     }
+  } finally {
+    isPushingToCloud = false;
   }
 }
 
@@ -298,6 +316,9 @@ async function autoPushToCloud(pin, dataObj, isManual = false) {
 // ------------------------------------------------------------
 async function autoFetchFromCloud(pin, onNewData, isManual = false) {
   if (!pin || typeof pin !== 'string') return false;
+  if (!isManual && (hasPendingLocalPush || isPushingToCloud)) {
+    return false;
+  }
   const cleanPin = cleanPinKey(pin);
   const dbUrl = getActiveFirebaseDb();
   if (!dbUrl) return false;
@@ -381,6 +402,19 @@ async function autoFetchFromCloud(pin, onNewData, isManual = false) {
 // ------------------------------------------------------------
 // 3. HOOK AUTOMÁTICO AL GUARDAR CUALQUIER CAMBIO
 // ------------------------------------------------------------
+function flushPendingPush(useKeepalive = false) {
+  if (!hasPendingLocalPush) return;
+  if (autoSyncDebounceTimer) {
+    clearTimeout(autoSyncDebounceTimer);
+    autoSyncDebounceTimer = null;
+  }
+  const pin = getActivePin();
+  const currentData = pendingPushData || getCurrentAppDb();
+  if (pin && currentData) {
+    autoPushToCloud(pin, currentData, false, useKeepalive);
+  }
+}
+
 function onDatabaseSavedHook(data) {
   if (isReceivingFromServer) return;
   if (!hasInitialSyncCompleted) {
@@ -390,18 +424,18 @@ function onDatabaseSavedHook(data) {
   const pin = getActivePin();
   if (!pin) return;
 
+  hasPendingLocalPush = true;
+  pendingPushData = data || getCurrentAppDb();
   setAutoSyncStatus('⚡ Guardando cambios...');
+
   if (autoSyncDebounceTimer) {
     clearTimeout(autoSyncDebounceTimer);
   }
 
-  // Debounce de 1200ms para agrupar escrituras rápidas
+  // Debounce ágil de 450ms para subir cuanto antes desde móvil/PC
   autoSyncDebounceTimer = setTimeout(() => {
-    const currentData = data || getCurrentAppDb();
-    if (currentData) {
-      autoPushToCloud(pin, currentData, false);
-    }
-  }, 1200);
+    flushPendingPush(false);
+  }, 450);
 }
 
 // ------------------------------------------------------------
@@ -409,11 +443,12 @@ function onDatabaseSavedHook(data) {
 // ------------------------------------------------------------
 function startAutoSyncLoop() {
   const checkSync = (isFirstCheck = false) => {
-    if (isReceivingFromServer) return;
+    if (isReceivingFromServer || hasPendingLocalPush || isPushingToCloud) return;
     const pin = getActivePin();
     if (!pin) return;
 
     autoFetchFromCloud(pin, (newData) => {
+      if (hasPendingLocalPush || isPushingToCloud) return;
       isReceivingFromServer = true;
 
       // Actualizar variables globales de la app
@@ -445,15 +480,20 @@ function startAutoSyncLoop() {
   if (syncPollerInterval) clearInterval(syncPollerInterval);
   syncPollerInterval = setInterval(() => checkSync(false), 4000);
 
-  // 3. Eventos instantáneos al recuperar foco o volver a la pestaña en móviles
-  window.removeEventListener('focus', checkSync);
+  // 3. Eventos instantáneos al recuperar foco, ocultarse o cerrar pestaña en móviles
   window.addEventListener('focus', () => checkSync(false));
 
-  document.removeEventListener('visibilitychange', checkSync);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
+    if (document.visibilityState === 'hidden') {
+      // Si el usuario sale de la app en el móvil justo tras editar, subir al instante
+      flushPendingPush(true);
+    } else if (document.visibilityState === 'visible') {
       checkSync(false);
     }
+  });
+
+  window.addEventListener('pagehide', () => {
+    flushPendingPush(true);
   });
 
   updateSafetyBackupBanners();
