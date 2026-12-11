@@ -1772,9 +1772,40 @@ const KNOWN_LOCATIONS_COORDS = {
   "laguardia": [42.5539, -2.5847],
   "haro": [42.5764, -2.8475],
   "potes": [43.1539, -4.6236],
+  "camaleño": [43.1506, -4.6914],
+  "camaleno": [43.1506, -4.6914],
+  "cosgaya": [43.1289, -4.7495],
+  "espinama": [43.1404, -4.7834],
+  "turieno": [43.1528, -4.6512],
+  "santo toribio": [43.1505, -4.6542],
+  "la hermida": [43.2535, -4.6143],
+  "desfiladero de la hermida": [43.2535, -4.6143],
+  "san vicente de la barquera": [43.3858, -4.3991],
+  "comillas": [43.3869, -4.2912],
+  "santillana del mar": [43.3905, -4.1072],
   "fuente dé": [43.1444, -4.8117],
   "fuente de": [43.1444, -4.8117],
   "mogrovejo": [43.1481, -4.7103],
+  "cardona": [41.9144, 1.6810],
+  "nájera": [42.4161, -2.7347],
+  "najera": [42.4161, -2.7347],
+  "santo domingo de la calzada": [42.4414, -2.9531],
+  "ezcaray": [42.3264, -3.0147],
+  "briones": [42.5439, -2.7850],
+  "elciego": [42.5150, -2.6186],
+  "aguilar de campoo": [42.7925, -4.2603],
+  "cervera de pisuerga": [42.8639, -4.4975],
+  "riaño": [42.9742, -5.0028],
+  "riano": [42.9742, -5.0028],
+  "cangas de onís": [43.3508, -5.1284],
+  "cangas de onis": [43.3508, -5.1284],
+  "covadonga": [43.3095, -5.0540],
+  "llanes": [43.4214, -4.7547],
+  "ribadesella": [43.4614, -5.0586],
+  "palencia": [42.0096, -4.5288],
+  "segovia": [40.9429, -4.1088],
+  "ávila": [40.6567, -4.6812],
+  "avila": [40.6567, -4.6812],
   "león": [42.5987, -5.5671],
   "leon": [42.5987, -5.5671],
   "astorga": [42.4578, -6.0569],
@@ -1955,6 +1986,142 @@ function getDayRoutePoints(day, trip) {
   return { origin: accomCity, destination: `${accomCity} (Alrededores / Visita local)` };
 }
 
+const COORDS_CACHE_STORAGE_KEY = "PLANIFICADOR_COORDS_CACHE_V1";
+const ROUTES_CACHE_STORAGE_KEY = "PLANIFICADOR_ROUTES_CACHE_V1";
+const inFlightRouteRequests = new Map();
+const inFlightGeocodeRequests = new Map();
+let routeModalDebounceTimer = null;
+
+// Cargar coordenadas y rutas reales guardadas en caché local
+(function loadPersistentRouteCaches() {
+  try {
+    const savedCoords = localStorage.getItem(COORDS_CACHE_STORAGE_KEY);
+    if (savedCoords) {
+      const parsed = JSON.parse(savedCoords);
+      if (parsed && typeof parsed === "object") {
+        Object.entries(parsed).forEach(([k, v]) => {
+          if (Array.isArray(v) && v.length === 2) KNOWN_LOCATIONS_COORDS[k] = v;
+        });
+      }
+    }
+  } catch (e) {}
+  try {
+    const savedRoutes = localStorage.getItem(ROUTES_CACHE_STORAGE_KEY);
+    if (savedRoutes) {
+      const parsed = JSON.parse(savedRoutes);
+      if (parsed && typeof parsed === "object") {
+        Object.entries(parsed).forEach(([k, v]) => {
+          if (v && v.distanceKm > 0 && v.durationMin > 0) ROUTE_CACHE_GOOGLE_MAPS[k] = v;
+        });
+      }
+    }
+  } catch (e) {}
+})();
+
+function savePersistentCoord(nameKey, coords) {
+  if (!nameKey || !Array.isArray(coords) || coords.length !== 2) return;
+  const k = nameKey.toLowerCase().trim();
+  KNOWN_LOCATIONS_COORDS[k] = coords;
+  try {
+    const cur = JSON.parse(localStorage.getItem(COORDS_CACHE_STORAGE_KEY) || "{}");
+    cur[k] = coords;
+    localStorage.setItem(COORDS_CACHE_STORAGE_KEY, JSON.stringify(cur));
+  } catch (e) {}
+}
+
+function savePersistentRoute(origClean, destClean, distanceKm, durationMin) {
+  if (!origClean || !destClean || !distanceKm || !durationMin) return;
+  const key = `${origClean}|${destClean}`;
+  const entry = { distanceKm, durationMin, isRealOsrm: true };
+  ROUTE_CACHE_GOOGLE_MAPS[key] = entry;
+  try {
+    const cur = JSON.parse(localStorage.getItem(ROUTES_CACHE_STORAGE_KEY) || "{}");
+    cur[key] = entry;
+    localStorage.setItem(ROUTES_CACHE_STORAGE_KEY, JSON.stringify(cur));
+  } catch (e) {}
+}
+
+async function geocodeLocationOnline(locName) {
+  if (!locName) return null;
+  const existing = findCoordsForLocation(locName);
+  if (existing) return existing;
+
+  const clean = cleanLocationName(locName).toLowerCase().trim();
+  if (!clean || clean.length < 2) return null;
+  if (inFlightGeocodeRequests.has(clean)) return inFlightGeocodeRequests.get(clean);
+
+  const promise = (async () => {
+    try {
+      let res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=es,fr,pt,ad&q=${encodeURIComponent(clean)}`);
+      let data = res.ok ? await res.json() : [];
+      if (!data || data.length === 0) {
+        res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(clean)}`);
+        data = res.ok ? await res.json() : [];
+      }
+      if (data && data.length > 0) {
+        const coords = [parseFloat(data[0].lat), parseFloat(data[0].lon)];
+        if (!isNaN(coords[0]) && !isNaN(coords[1])) {
+          savePersistentCoord(clean, coords);
+          return coords;
+        }
+      }
+    } catch (e) {
+      console.warn("[RouteCalc] Error geocodificando:", clean, e);
+    } finally {
+      inFlightGeocodeRequests.delete(clean);
+    }
+    return null;
+  })();
+
+  inFlightGeocodeRequests.set(clean, promise);
+  return promise;
+}
+
+async function fetchRealRoadRoute(origin, destination) {
+  const origClean = cleanLocationName(origin);
+  const destClean = cleanLocationName(destination);
+  if (!origClean || !destClean) return null;
+  if (origClean.toLowerCase() === destClean.toLowerCase()) return { distanceKm: 5, durationMin: 10, isRealOsrm: true };
+
+  const key1 = `${origClean}|${destClean}`;
+  const key2 = `${destClean}|${origClean}`;
+  if (ROUTE_CACHE_GOOGLE_MAPS[key1]?.isRealOsrm) return ROUTE_CACHE_GOOGLE_MAPS[key1];
+  if (ROUTE_CACHE_GOOGLE_MAPS[key2]?.isRealOsrm) return ROUTE_CACHE_GOOGLE_MAPS[key2];
+
+  if (inFlightRouteRequests.has(key1)) return inFlightRouteRequests.get(key1);
+
+  const promise = (async () => {
+    try {
+      const [c1, c2] = await Promise.all([
+        geocodeLocationOnline(origin),
+        geocodeLocationOnline(destination)
+      ]);
+      if (!c1 || !c2) return null;
+
+      // Consulta real de ruta por carretera en coche (OSRM gratuito)
+      const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${c1[1]},${c1[0]};${c2[1]},${c2[0]}?overview=false`;
+      const res = await fetch(osrmUrl);
+      if (!res.ok) return null;
+      const json = await res.json();
+      if (json && json.routes && json.routes.length > 0) {
+        const route = json.routes[0];
+        const distanceKm = Math.max(1, Math.round((route.distance || 0) / 1000));
+        const durationMin = Math.max(1, Math.round((route.duration || 0) / 60));
+        savePersistentRoute(origClean, destClean, distanceKm, durationMin);
+        return { distanceKm, durationMin, isRealOsrm: true };
+      }
+    } catch (e) {
+      console.warn("[RouteCalc] Error consultando ruta real OSRM:", e);
+    } finally {
+      inFlightRouteRequests.delete(key1);
+    }
+    return null;
+  })();
+
+  inFlightRouteRequests.set(key1, promise);
+  return promise;
+}
+
 function findCoordsForLocation(locName) {
   if (!locName) return null;
   // 1. Detectar si son coordenadas directas
@@ -1965,9 +2132,12 @@ function findCoordsForLocation(locName) {
   const clean = cleanLocationName(locName).toLowerCase().trim();
   if (KNOWN_LOCATIONS_COORDS[clean]) return KNOWN_LOCATIONS_COORDS[clean];
 
-  for (const [key, coords] of Object.entries(KNOWN_LOCATIONS_COORDS)) {
-    if (clean.includes(key) || key.includes(clean)) {
-      return coords;
+  // Evitar coincidencias parciales cortas erróneas: exigir >= 4 caracteres
+  if (clean.length >= 4) {
+    for (const [key, coords] of Object.entries(KNOWN_LOCATIONS_COORDS)) {
+      if (key.length >= 4 && (clean.includes(key) || key.includes(clean))) {
+        return coords;
+      }
     }
   }
   return null;
@@ -2070,72 +2240,63 @@ function calculateRouteMetrics(origin, destination, departureTime = "09:00", sto
 
   let distanceKm = 0;
   let durationMin = 0;
+  let isEstimatedOnly = false;
 
-  // 1. Comprobar caché exacto o inverso de Google Maps
-  const key1 = `${origClean}|${destClean}`;
-  const key2 = `${destClean}|${origClean}`;
-  if (ROUTE_CACHE_GOOGLE_MAPS[key1]) {
-    distanceKm = ROUTE_CACHE_GOOGLE_MAPS[key1].distanceKm;
-    durationMin = ROUTE_CACHE_GOOGLE_MAPS[key1].durationMin;
-  } else if (ROUTE_CACHE_GOOGLE_MAPS[key2]) {
-    distanceKm = ROUTE_CACHE_GOOGLE_MAPS[key2].distanceKm;
-    durationMin = ROUTE_CACHE_GOOGLE_MAPS[key2].durationMin;
+  // 0. Si se pasan datos reales personalizados válidos
+  const parsedCustomDist = parseFloat(customDist);
+  const parsedCustomDur = parseFloat(customDuration);
+  if (parsedCustomDist > 0 && parsedCustomDur > 0) {
+    distanceKm = Math.round(parsedCustomDist);
+    durationMin = Math.round(parsedCustomDur);
   } else {
-    // 2. Comprobar coincidencia por substring en las claves de la caché
-    let found = false;
-    for (const k of Object.keys(ROUTE_CACHE_GOOGLE_MAPS)) {
-      const [kOrig, kDest] = k.split("|");
-      if ((origClean.toLowerCase().includes(kOrig.toLowerCase()) || kOrig.toLowerCase().includes(origClean.toLowerCase())) &&
-          (destClean.toLowerCase().includes(kDest.toLowerCase()) || kDest.toLowerCase().includes(destClean.toLowerCase()))) {
-        distanceKm = ROUTE_CACHE_GOOGLE_MAPS[k].distanceKm;
-        durationMin = ROUTE_CACHE_GOOGLE_MAPS[k].durationMin;
-        found = true;
-        break;
-      }
-    }
-
-    if (!found) {
-      // 3. Cálculo dinámico por coordenadas (cualquier punto del mapa o ciudad)
+    // 1. Comprobar caché exacto o inverso (rutas reales OSRM y rutas conocidas)
+    const key1 = `${origClean}|${destClean}`;
+    const key2 = `${destClean}|${origClean}`;
+    if (ROUTE_CACHE_GOOGLE_MAPS[key1]) {
+      distanceKm = ROUTE_CACHE_GOOGLE_MAPS[key1].distanceKm;
+      durationMin = ROUTE_CACHE_GOOGLE_MAPS[key1].durationMin;
+    } else if (ROUTE_CACHE_GOOGLE_MAPS[key2]) {
+      distanceKm = ROUTE_CACHE_GOOGLE_MAPS[key2].distanceKm;
+      durationMin = ROUTE_CACHE_GOOGLE_MAPS[key2].durationMin;
+    } else if (origClean.toLowerCase() === destClean.toLowerCase()) {
+      distanceKm = 5;
+      durationMin = 10;
+    } else {
+      // 2. Cálculo por coordenadas (mientras llega la ruta exacta por carretera OSRM)
       const c1 = findCoordsForLocation(origin);
       const c2 = findCoordsForLocation(destination);
       if (c1 && c2) {
         const airDist = haversineDistanceKm(c1, c2);
-        // Factor de carretera real de Google Maps (1.28x sobre distancia en línea recta)
-        distanceKm = Math.max(2, Math.round(airDist * 1.28));
-        const speedKmh = distanceKm > 200 ? 105 : (distanceKm > 70 ? 85 : (distanceKm > 25 ? 60 : 38));
+        distanceKm = Math.max(2, Math.round(airDist * 1.32));
+        const speedKmh = distanceKm > 200 ? 92 : (distanceKm > 70 ? 78 : (distanceKm > 25 ? 58 : 38));
         durationMin = Math.max(4, Math.round((distanceKm / speedKmh) * 60));
+        isEstimatedOnly = true;
       } else {
-        // 4. Estimación dinámica sensible si son puntos sin coordenadas exactas
-        if (origClean.toLowerCase() === destClean.toLowerCase()) {
-          distanceKm = 5;
-          durationMin = 10;
-        } else {
-          let hash = 0;
-          for (let i = 0; i < origClean.length; i++) hash += origClean.charCodeAt(i) * (i + 1);
-          for (let j = 0; j < destClean.length; j++) hash += destClean.charCodeAt(j) * (j + 2);
-          distanceKm = 20 + (hash % 180);
-          durationMin = Math.max(15, Math.round((distanceKm / 75) * 60));
-        }
+        // Sin coordenadas todavía: NO inventar números falsos, esperar al cálculo real online
+        distanceKm = 0;
+        durationMin = 0;
+        isEstimatedOnly = true;
       }
     }
   }
 
-  const arrivalDirect = calculateArrivalTime(departureTime, durationMin);
-  const arrivalWithStops = calculateArrivalTime(departureTime, durationMin + stops);
+  const arrivalDirect = durationMin > 0 ? calculateArrivalTime(departureTime, durationMin) : "";
+  const arrivalWithStops = durationMin > 0 ? calculateArrivalTime(departureTime, durationMin + stops) : "";
 
   return {
     distanceKm: distanceKm,
     durationMin: durationMin,
-    durationFormatted: formatDurationHuman(durationMin),
+    durationFormatted: durationMin > 0 ? formatDurationHuman(durationMin) : "",
     departureTime: departureTime,
     stopCount: stopsCount,
     stopDurationMin: stops,
     stopDurationHhMm: formatMinutesToHhMm(stops),
-    stopDurationFormatted: formatDurationHuman(stops),
-    totalDurationMin: durationMin + stops,
-    totalDurationFormatted: formatDurationHuman(durationMin + stops),
+    stopDurationFormatted: stops > 0 ? formatDurationHuman(stops) : "",
+    totalDurationMin: durationMin > 0 ? (durationMin + stops) : 0,
+    totalDurationFormatted: durationMin > 0 ? formatDurationHuman(durationMin + stops) : "",
     arrivalTime: arrivalDirect,
     arrivalWithStopsTime: arrivalWithStops,
+    isEstimatedOnly: isEstimatedOnly,
     googleMapsUrl: buildGoogleMapsDirUrl(origin, destination)
   };
 }
@@ -2843,6 +3004,21 @@ function updateDedicatedRouteModalPreview() {
 
   // Renderizar trazado interactivo en el mini mapa
   updateRouteModalMiniMap(originVal, destVal, m);
+
+  // Consultar cálculo real por carretera online (Nominatim + OSRM) si aún es estimación o desconocido
+  if (originVal && destVal && m.isEstimatedOnly) {
+    if (routeModalDebounceTimer) clearTimeout(routeModalDebounceTimer);
+    routeModalDebounceTimer = setTimeout(async () => {
+      const real = await fetchRealRoadRoute(originVal, destVal);
+      if (real && real.distanceKm > 0) {
+        const curOrig = document.getElementById("routeModalOrigin")?.value.trim() || "";
+        const curDest = document.getElementById("routeModalDestination")?.value.trim() || "";
+        if (curOrig === originVal && curDest === destVal) {
+          updateDedicatedRouteModalPreview();
+        }
+      }
+    }, 450);
+  }
 }
 
 function saveDayRouteFromDedicatedModal() {
@@ -3393,6 +3569,18 @@ function renderDayRouteBoxHtml(day, trip, actIdx = 0) {
   const customDur = act.customDuration || (actIdx === 0 ? day.customDuration : null);
 
   const m = calculateRouteMetrics(orig, dest, depTime, stopMin, customDist, customDur, stopCount);
+
+  // Si falta la distancia real por carretera (es estimación o 0), consultar en segundo plano y refrescar
+  if (orig && dest && m.isEstimatedOnly) {
+    const keyBg = `${cleanLocationName(orig)}|${cleanLocationName(dest)}`;
+    if (!inFlightRouteRequests.has(keyBg)) {
+      fetchRealRoadRoute(orig, dest).then(real => {
+        if (real && real.distanceKm > 0) {
+          renderItineraryTab();
+        }
+      });
+    }
+  }
 
   const originHtml = orig ? `
     <span class="route-point-tag origin" title="Punto de salida / origen en Google Maps">
